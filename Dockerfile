@@ -24,10 +24,6 @@ ARG XX_VERSION=1.7.0
 ARG BUILDKIT_DEBUG
 ARG EXPORT_BASE=alpine
 
-# minio for s3 integration tests
-FROM quay.io/minio/minio:${MINIO_VERSION} AS minio
-FROM quay.io/minio/mc:${MINIO_MC_VERSION} AS minio-mc
-
 # xx is a helper for cross-compilation
 FROM --platform=$BUILDPLATFORM tonistiigi/xx:${XX_VERSION} AS xx
 
@@ -289,6 +285,32 @@ RUN --mount=target=/root/.cache,type=cache <<EOT
   fi
 EOT
 
+# minio for s3 integration tests
+# The quay.io/minio images and dl.min.io binaries for these releases were
+# withdrawn when MinIO archived its community edition, so build the same
+# release tags from source.
+FROM gobuild-base AS minio
+WORKDIR /go/src/github.com/minio/minio
+ARG MINIO_VERSION
+ADD --keep-git-dir=true "https://github.com/minio/minio.git#$MINIO_VERSION" .
+ARG TARGETPLATFORM
+RUN --mount=target=/root/.cache,type=cache <<EOT
+  set -ex
+  CGO_ENABLED=0 xx-go build -trimpath -tags kqueue -o /usr/bin/minio .
+  xx-verify --static /usr/bin/minio
+EOT
+
+FROM gobuild-base AS minio-mc
+WORKDIR /go/src/github.com/minio/mc
+ARG MINIO_MC_VERSION
+ADD --keep-git-dir=true "https://github.com/minio/mc.git#$MINIO_MC_VERSION" .
+ARG TARGETPLATFORM
+RUN --mount=target=/root/.cache,type=cache <<EOT
+  set -ex
+  CGO_ENABLED=0 xx-go build -trimpath -tags kqueue -o /usr/bin/mc .
+  xx-verify --static /usr/bin/mc
+EOT
+
 FROM gobuild-base AS rootlesskit
 WORKDIR /go/src/github.com/rootless-containers/rootlesskit
 ARG ROOTLESSKIT_VERSION
@@ -323,7 +345,11 @@ ARG TARGETPLATFORM
 RUN --mount=target=/root/.cache,type=cache <<EOT
   set -ex
   xx-go install "gotest.tools/gotestsum@${GOTESTSUM_VERSION}"
-  xx-go install "github.com/wadey/gocovmerge@latest"
+  # gocovmerge ships no go.mod, so installing it at @latest resolves
+  # golang.org/x/tools to its newest release, which now requires a newer Go
+  # than GO_VERSION; pin x/tools to the release current at buildkit v0.25.1.
+  mkdir -p /tmp/gocovmerge
+  (cd /tmp/gocovmerge && go mod init gocovmerge-build && go get github.com/wadey/gocovmerge@latest golang.org/x/tools@v0.37.0 && xx-go install github.com/wadey/gocovmerge)
   mkdir /out
   if ! xx-info is-cross; then
     /go/bin/gotestsum --version
